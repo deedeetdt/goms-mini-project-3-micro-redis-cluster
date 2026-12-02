@@ -1,0 +1,15 @@
+2026-11-30T17:00:33.728680+00:00
+Darwin
+25.3.0
+arm64
+8 logical CPUs
+Python 3.14.7
+rustc 1.91.0 (f8297e351 2025-10-28)
+redis-benchmark 8.10.2
+Apple M3
+base_port=24360 repeats=3
+coordinator sha256=fc8e01d77da5d01da736ab906b048e32c6f571d0e11927b3a08a5108211ed6d0
+storage-node sha256=954663058cd7dd330134b69498adf8e8f1a4f7fe9b9ab76e7e601e47fec5428b
+cluster-ctl sha256=eaaf10564aab59418b2aa93cb326bdb3073ac9fe2f247aa157ae74d2f8aa0607
+router sha256=d108099d21486d9f1a5b132475e175edf4fdc372cd6099c990ef18388102f78f
+examples/ring_metrics sha256=f75cfc16d1ca52b1dc2b1e4bb063d835fc2359eab773076caf899d7ffc64d2b5
