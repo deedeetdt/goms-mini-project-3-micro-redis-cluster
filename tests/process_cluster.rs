@@ -6,12 +6,14 @@ use micro_redis_cluster::{
     wire::{Conn, Frame, bulk, words},
 };
 use std::{
-    net::TcpListener,
+    net::SocketAddr,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 use tokio::time::{sleep, timeout};
 
+#[path = "support/ports.rs"]
+mod ports;
 #[path = "support/relay.rs"]
 mod relay;
 use relay::Relay;
@@ -25,37 +27,36 @@ impl Drop for Process {
     }
 }
 
-struct Port(TcpListener);
+struct Port(SocketAddr);
 
 impl Port {
     fn reserve() -> Self {
-        Self(TcpListener::bind("127.0.0.1:0").unwrap())
+        Self(ports::reserve())
     }
 
     fn address(&self) -> String {
-        self.0.local_addr().unwrap().to_string()
+        self.0.to_string()
     }
 
     async fn start(self, bin: &str, options: &[&str]) -> Process {
         let addr = self.address();
-        drop(self);
         Process::start(&addr, bin, options).await
     }
 }
 
 impl Process {
     async fn start(addr: &str, bin: &str, options: &[&str]) -> Process {
-        let mut process = Process(
+        let mut process = Process(ports::spawn(
             Command::new(bin)
                 .args(["--listen", addr])
                 .args(options)
-                .stdin(Stdio::null())
-                .spawn()
-                .unwrap(),
-        );
+                .stdin(Stdio::null()),
+        ));
         let end = Instant::now() + Duration::from_secs(5);
         loop {
-            assert!(process.0.try_wait().unwrap().is_none(), "{bin} exited");
+            if let Some(status) = process.0.try_wait().unwrap() {
+                panic!("{bin} exited with {status} during startup at {addr}");
+            }
             if micro_redis_cluster::wire::rpc(addr, words(&["PING"]))
                 .await
                 .is_ok()
@@ -70,23 +71,20 @@ impl Process {
 
 fn signal(router: &Process, signal: &str) {
     assert!(
-        Command::new("kill")
-            .args([signal, &router.0.id().to_string()])
-            .status()
+        ports::spawn(Command::new("kill").args([signal, &router.0.id().to_string()]))
+            .wait()
             .unwrap()
             .success()
     );
 }
 
 fn ctl(addr: &str, args: &[&str]) -> String {
-    let mut child = Process(
+    let mut child = Process(ports::spawn(
         Command::new(env!("CARGO_BIN_EXE_cluster-ctl"))
             .args(["--coordinator", addr])
             .args(args)
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
+            .stdout(Stdio::piped()),
+    ));
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         if let Some(status) = child.0.try_wait().unwrap() {
@@ -474,3 +472,13 @@ async fn lost_handoff_replies_preserve_accepted_writes_and_finish_removal() {
         Frame::Array(vec![bulk("first"), bulk("second")])
     );
 }
+
+#[path = "support/concurrent_list.rs"]
+mod concurrent_list;
+#[path = "support/membership_cases.rs"]
+mod membership_cases;
+#[path = "support/router_cases.rs"]
+mod router_cases;
+
+#[path = "support/course_cases.rs"]
+mod course_cases;

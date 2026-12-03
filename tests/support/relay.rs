@@ -1,4 +1,4 @@
-//! A loopback relay that can hold one request or discard one completed reply.
+//! A loopback relay that can delay one request or delay or drop one reply.
 use super::Port;
 use micro_redis_cluster::wire::{Frame, rpc, serve_listener};
 use std::{
@@ -11,7 +11,8 @@ use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::timeout};
 #[derive(PartialEq)]
 enum Point {
     BeforeRequest,
-    AfterReply,
+    HoldReply,
+    DropReply,
 }
 
 struct Trap {
@@ -56,8 +57,9 @@ impl Relay {
         let next: Arc<Mutex<Option<Trap>>> = Arc::default();
         let pending = next.clone();
         let backend = backend.to_owned();
-        port.0.set_nonblocking(true).unwrap();
-        let listener = TcpListener::from_std(port.0).unwrap();
+        let socket = std::net::TcpListener::bind(port.0).expect("bind reserved relay address");
+        socket.set_nonblocking(true).unwrap();
+        let listener = TcpListener::from_std(socket).unwrap();
         let task = tokio::spawn(serve_listener(listener, move |mut conn| {
             let pending = pending.clone();
             let backend = backend.clone();
@@ -75,8 +77,11 @@ impl Relay {
                     }
                     let reply = rpc(&backend, args).await?;
                     if let Some(trap) = trap {
-                        trap.wait(Some(reply)).await;
-                        return Ok(());
+                        if trap.point == Point::DropReply {
+                            trap.wait(Some(reply)).await;
+                            return Ok(());
+                        }
+                        trap.wait(Some(reply.clone())).await;
                     }
                     conn.send(&reply).await?;
                 }
@@ -111,8 +116,12 @@ impl Relay {
         self.arm(command, Point::BeforeRequest)
     }
 
+    pub fn hold_reply(&self, command: &'static [u8]) -> Gate {
+        self.arm(command, Point::HoldReply)
+    }
+
     pub fn drop_reply(&self, command: &'static [u8]) -> Gate {
-        self.arm(command, Point::AfterReply)
+        self.arm(command, Point::DropReply)
     }
 }
 
