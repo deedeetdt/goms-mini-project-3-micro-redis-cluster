@@ -33,14 +33,14 @@ pub struct Coordinator {
     next_session: AtomicU64,
 }
 
-async fn checked(addr: &str, args: Args) -> Result<Frame, String> {
-    match wire::rpc(addr, args)
-        .await
-        .map_err(|e| format!("{addr}: {e}"))?
-    {
+fn checked(addr: &str, reply: io::Result<Frame>) -> Result<Frame, String> {
+    match reply.map_err(|e| format!("{addr}: {e}"))? {
         Frame::Error(e) => Err(e.to_string()),
         reply => Ok(reply),
     }
+}
+async fn transfer_rpc(addr: &str, args: Args) -> Result<Frame, String> {
+    checked(addr, wire::retry_rpc(addr, args).await)
 }
 impl Coordinator {
     pub async fn listen(addr: &str, vnodes: usize) -> io::Result<()> {
@@ -99,7 +99,7 @@ impl Coordinator {
                     }
                 );
                 for node in nodes {
-                    match checked(&node, words(&["COUNT"])).await {
+                    match wire::rpc(&node, words(&["COUNT"])).await {
                         Ok(Frame::Integer(n)) => report += &format!("{node} keys {n}\n"),
                         _ => report += &format!("{node} count unavailable\n"),
                     }
@@ -130,7 +130,8 @@ impl Coordinator {
             if nodes.iter().any(|n| n == addr) {
                 return Err("already a member".into());
             }
-            if checked(addr, words(&["READY"])).await? != ok() {
+            let ready = wire::rpc(addr, words(&["READY"])).await;
+            if checked(addr, ready)? != ok() {
                 return Err("node must be empty and unowned".into());
             }
             nodes.push(addr.to_owned());
@@ -170,8 +171,9 @@ impl Coordinator {
             let epoch = epoch.to_string();
             let lower = lo.to_string();
             let upper = hi.to_string();
-            let payload = if let Some(donor) = old.owner(hi) {
-                match checked(donor, words(&["GIVE", &epoch, &lower, &upper])).await? {
+            let donor = old.owner(hi);
+            let payload = if let Some(donor) = donor {
+                match transfer_rpc(donor, words(&["GIVE", &epoch, &lower, &upper])).await? {
                     Frame::BulkString(b) => b.to_vec(),
                     _ => return Err("invalid snapshot reply".into()),
                 }
@@ -181,13 +183,21 @@ impl Coordinator {
             let receiver = next.owner(hi).ok_or("empty target ring")?;
             let mut take = words(&["TAKE", &epoch, &lower, &upper]);
             take.push(payload);
-            if checked(receiver, take).await? != ok() {
+            if transfer_rpc(receiver, take).await? != ok() {
                 return Err("receiver did not confirm import".into());
             }
-            let mut s = self.state.write().await;
-            s.routes.ring.points.insert(hi, receiver.into());
-            s.routes.revision += 1;
-            s.progress = format!("transferred {}/{} intervals", i + 1, moving.len());
+            {
+                let mut s = self.state.write().await;
+                s.routes.ring.points.insert(hi, receiver.into());
+                s.routes.revision += 1;
+                s.progress = format!("transferred {}/{} intervals", i + 1, moving.len());
+            }
+            if let Some(donor) = donor {
+                let forget = words(&["FORGET", &epoch, &lower, &upper]);
+                if transfer_rpc(donor, forget).await? != ok() {
+                    return Err("donor did not confirm export cleanup".into());
+                }
+            }
         }
         let mut s = self.state.write().await;
         s.routes.ring = next;

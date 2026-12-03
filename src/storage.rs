@@ -4,6 +4,7 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
+use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -94,7 +95,7 @@ const SHARDS: usize = 32;
 
 // A ring arc (lo,hi] becomes at most two ordinary inclusive spans. Equal
 // endpoints mark the whole ring, including hashes 0 and u64::MAX.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct ArcRange {
     lo: u64,
     hi: u64,
@@ -165,11 +166,25 @@ impl Ownership {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TransferId {
+    epoch: u64,
+    range: ArcRange,
+}
+
+// Transfers are issued one at a time. The active donor keeps its snapshot
+// until FORGET, and the receiver remembers its most recent successful grant.
+#[derive(Default)]
+struct Transfers {
+    export: Option<(TransferId, Bytes)>,
+    last_import: Option<TransferId>,
+}
+
 pub struct Storage {
     standalone: bool,
     ownership: RwLock<Ownership>,
     // Coordinator changes are serialized. Ordinary requests never take this lock.
-    transfer: Mutex<()>,
+    transfer: Mutex<Transfers>,
     shards: [Shard; SHARDS],
     count: AtomicUsize,
 }
@@ -196,7 +211,7 @@ impl Storage {
         Self {
             standalone,
             ownership: RwLock::new(Ownership::new()),
-            transfer: Mutex::new(()),
+            transfer: Mutex::default(),
             shards: std::array::from_fn(|_| Shard::default()),
             count: AtomicUsize::new(0),
         }
@@ -220,8 +235,9 @@ impl Storage {
                 Frame::Integer(self.count.load(Ordering::Relaxed) as i64)
             }
             b"READY" if args.len() == 1 && !self.standalone => {
-                let _change = self.transfer.lock().unwrap();
-                if self.count.load(Ordering::Relaxed) == 0
+                let transfer = self.transfer.lock().unwrap();
+                if transfer.export.is_none()
+                    && self.count.load(Ordering::Relaxed) == 0
                     && self.ownership.read().unwrap().0.values().all(|l| !l.owned)
                 {
                     ok()
@@ -246,7 +262,7 @@ impl Storage {
                     Some(RequestId { session, sequence }),
                 )
             }
-            b"TAKE" | b"GIVE" if !self.standalone => self.move_range(args),
+            b"TAKE" | b"GIVE" | b"FORGET" if !self.standalone => self.move_range(args),
             _ if self.standalone => self.execute(args, false, None),
             _ => err("ERR unsupported storage command"),
         }
@@ -263,7 +279,26 @@ impl Storage {
             return err("ERR invalid transfer coordinates");
         };
         let range = ArcRange { lo, hi };
-        let _change = self.transfer.lock().unwrap();
+        let id = TransferId { epoch, range };
+        let mut transfer = self.transfer.lock().unwrap();
+        if args[0].eq_ignore_ascii_case(b"FORGET") {
+            if transfer
+                .export
+                .as_ref()
+                .is_some_and(|(saved, _)| *saved == id)
+            {
+                transfer.export = None;
+            }
+            return ok();
+        }
+        if grant && transfer.last_import == Some(id) {
+            return ok();
+        }
+        if let Some((saved, snapshot)) = &transfer.export {
+            if !grant && *saved == id {
+                return Frame::BulkString(snapshot.clone());
+            }
+        }
         if !self
             .ownership
             .read()
@@ -271,6 +306,9 @@ impl Storage {
             .may_change(range, epoch, grant)
         {
             return err("ERR invalid ownership transition");
+        }
+        if transfer.export.is_some() {
+            return err("ERR previous export is awaiting cleanup");
         }
         if grant {
             let payload = args.pop().unwrap();
@@ -303,6 +341,7 @@ impl Storage {
             }
             // All imported values exist before the first command can be admitted.
             self.ownership.write().unwrap().change(range, epoch, true);
+            transfer.last_import = Some(id);
             ok()
         } else {
             // This waits for every command admitted under the old lease to finish.
@@ -324,11 +363,11 @@ impl Storage {
                 }
             }
             // Serialization runs without any ownership or key-data lock.
-            Frame::BulkString(
-                serde_json::to_vec(&items)
-                    .expect("snapshot consists of byte vectors")
-                    .into(),
-            )
+            let snapshot =
+                Bytes::from(serde_json::to_vec(&items).expect("snapshot consists of byte vectors"));
+            transfer.export = Some((id, snapshot.clone()));
+            transfer.last_import = None;
+            Frame::BulkString(snapshot)
         }
     }
     fn shard(&self, h: u64) -> &Shard {

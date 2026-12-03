@@ -222,7 +222,51 @@ fn lost_push_reply_is_replayed_exactly_after_handoff_and_type_change() {
     // A genuine data error also consumes the sequence and survives handoff.
     let wrong = ["OP", "2", "71", "10", "RPUSH", "list", "invalid"];
     assert_eq!(call(&receiver, &wrong), wrong_type());
+    assert_eq!(call(&donor, &["FORGET", "2", "0", "0"]), ok());
     assert_eq!(take(&donor, 3, 0, 0, give(&receiver, 3, 0, 0)), ok());
     assert_eq!(call(&donor, &wrong), wrong_type());
     assert_eq!(call(&donor, &lost), err("ERR stale mutation sequence"));
+}
+
+#[test]
+fn transfer_retries_match_the_exact_arc_and_never_reinstall_data() {
+    let a = Storage::new(false);
+    let b = Storage::new(false);
+    assert_eq!(take(&a, 1, 0, 0, vec![]), ok());
+    let push = ["OP", "1", "27", "1", "RPUSH", "queue", "apple"];
+    assert_eq!(call(&a, &push), Frame::Integer(1));
+    let snapshot = give(&a, 2, 0, 0);
+    assert_eq!(give(&a, 2, 0, 0), snapshot);
+    assert!(matches!(call(&a, &["READY"]), Frame::Error(_)));
+    assert_eq!(take(&b, 2, 0, 0, snapshot.clone()), ok());
+    assert_eq!(
+        call(&b, &["OP", "2", "28", "1", "RPUSH", "queue", "pear"]),
+        Frame::Integer(2)
+    );
+    assert_eq!(take(&b, 2, 0, 0, snapshot.clone()), ok());
+    assert!(matches!(take(&b, 2, 1, 2, vec![]), Frame::Error(_)));
+    assert_eq!(call(&b, &push), Frame::Integer(1));
+    assert_eq!(call(&a, &["FORGET", "2", "0", "0"]), ok());
+    assert_eq!(call(&a, &["FORGET", "2", "0", "0"]), ok());
+    assert!(matches!(
+        call(&a, &["GIVE", "2", "0", "0"]),
+        Frame::Error(_)
+    ));
+
+    let returning = give(&b, 3, 0, 0);
+    assert!(matches!(take(&b, 2, 0, 0, snapshot), Frame::Error(_)));
+    assert_eq!(take(&a, 3, 0, 0, returning), ok());
+    assert_eq!(call(&b, &["FORGET", "3", "0", "0"]), ok());
+    assert_eq!(
+        call(&a, &["DO", "1", "LRANGE", "queue", "0", "-1"]),
+        Frame::Array(vec![bulk("apple"), bulk("pear")])
+    );
+    assert_eq!(call(&a, &push), Frame::Integer(1));
+
+    let latest = give(&a, 4, 0, 0);
+    // A delayed cleanup from the first move must leave the new export intact.
+    assert_eq!(call(&a, &["FORGET", "2", "0", "0"]), ok());
+    assert_eq!(give(&a, 4, 0, 0), latest);
+    assert_eq!(call(&a, &["FORGET", "4", "0", "0"]), ok());
+    assert_eq!(call(&a, &["READY"]), ok());
 }

@@ -374,3 +374,103 @@ async fn retries_connect_when_a_removed_address_returns_during_refresh() {
         Frame::Array(vec![bulk("first"), bulk("second")])
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lost_handoff_replies_preserve_accepted_writes_and_finish_removal() {
+    use micro_redis_cluster::wire::{err, ok, rpc};
+    let [c, a, b, proxy_a, proxy_b, stale, current] = std::array::from_fn(|_| Port::reserve());
+    let (coord, backend_a, backend_b, donor, receiver, r0, r1) = (
+        c.address(),
+        a.address(),
+        b.address(),
+        proxy_a.address(),
+        proxy_b.address(),
+        stale.address(),
+        current.address(),
+    );
+    let _coordinator = c
+        .start(env!("CARGO_BIN_EXE_coordinator"), &["--vnodes", "1"])
+        .await;
+    let _a = a.start(env!("CARGO_BIN_EXE_storage-node"), &[]).await;
+    let _b = b.start(env!("CARGO_BIN_EXE_storage-node"), &[]).await;
+    let source = Relay::start(proxy_a, &backend_a);
+    let dest = Relay::start(proxy_b, &backend_b);
+
+    // This router remembers B from before A joined. It can reach B as soon
+    // as B owns the key again, even while the returning TAKE reply is held.
+    ctl(&coord, &["add-node", &receiver]);
+    let _r0 = stale
+        .start(env!("CARGO_BIN_EXE_router"), &["--coordinator", &coord])
+        .await;
+    ctl(&coord, &["add-node", &donor]);
+    let _r1 = current
+        .start(env!("CARGO_BIN_EXE_router"), &["--coordinator", &coord])
+        .await;
+    let ring = Ring::new(&[donor.clone(), receiver.clone()], 1).unwrap();
+    let key = (0..)
+        .map(|i| format!("handoff-{i}"))
+        .find(|k| ring.owner(hash(k.as_bytes())) == Some(donor.as_str()))
+        .unwrap();
+    let mut client = Conn::connect(&r1).await.unwrap();
+    assert_eq!(
+        command(&mut client, &["RPUSH", &key, "first"]).await,
+        Frame::Integer(1)
+    );
+
+    let mut give = source.drop_reply(b"GIVE");
+    let mut take = dest.drop_reply(b"TAKE");
+    let mut operator = Conn::connect(&coord).await.unwrap();
+    let leaving = donor.clone();
+    let mut removal =
+        tokio::spawn(async move { command(&mut operator, &["remove-node", &leaving]).await });
+    assert!(matches!(give.reached().await, Some(Frame::BulkString(_))));
+    assert_eq!(
+        rpc(&donor, words(&["DO", "1", "LLEN", &key]))
+            .await
+            .unwrap(),
+        err("REFUSED")
+    );
+    assert_eq!(
+        rpc(&receiver, words(&["DO", "1", "LLEN", &key]))
+            .await
+            .unwrap(),
+        err("REFUSED")
+    );
+    give.release();
+
+    tokio::select! {
+        observed = take.reached() => assert_eq!(observed, Some(ok())),
+        early = &mut removal => panic!("remove returned before TAKE: {early:?}"),
+    }
+    let mut stale_client = Conn::connect(&r0).await.unwrap();
+    assert_eq!(
+        command(&mut stale_client, &["RPUSH", &key, "second"]).await,
+        Frame::Integer(2)
+    );
+
+    let mut cleanup = source.drop_reply(b"FORGET");
+    take.release();
+    tokio::select! {
+        observed = cleanup.reached() => assert_eq!(observed, Some(ok())),
+        early = &mut removal => panic!("remove returned before donor cleanup: {early:?}"),
+    }
+    // The route has been published, but remove cannot report successful drain
+    // until it knows that the donor released its saved export.
+    assert_eq!(
+        command(&mut client, &["LLEN", &key]).await,
+        Frame::Integer(2)
+    );
+    assert!(!removal.is_finished());
+    cleanup.release();
+    assert_eq!(removal.await.unwrap(), ok());
+    assert_eq!(rpc(&donor, words(&["READY"])).await.unwrap(), ok());
+    assert_eq!(
+        command(&mut client, &["LRANGE", &key, "0", "-1"]).await,
+        Frame::Array(vec![bulk("first"), bulk("second")])
+    );
+    ctl(&coord, &["add-node", &donor]);
+    assert_eq!(
+        command(&mut stale_client, &["LRANGE", &key, "0", "-1"]).await,
+        Frame::Array(vec![bulk("first"), bulk("second")])
+    );
+}

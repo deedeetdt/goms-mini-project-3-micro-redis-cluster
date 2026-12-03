@@ -16,7 +16,7 @@ async fn main() -> io::Result<()> {
         let node = storage.clone();
         async move {
             while let Some(args) = conn.receive().await? {
-                let reply = if matches!(args[0].as_slice(), b"GIVE" | b"TAKE") {
+                let reply = if matches!(args[0].as_slice(), b"GIVE" | b"TAKE" | b"FORGET") {
                     let node = node.clone();
                     tokio::task::spawn_blocking(move || node.handle(args)).await?
                 } else {
