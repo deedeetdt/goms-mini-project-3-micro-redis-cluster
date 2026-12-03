@@ -60,6 +60,8 @@ A router that contacts the wrong node gets `REFUSED`, refreshes the table, and r
 
 Each writing client connection obtains a unique session ID from the coordinator. Its router numbers mutations in client order. Each key records the most recent mutation and reply for each writing session under the same lock as the data. If a push executes just before A retires and its response is interrupted, the router retries the same identity at B. B returns the original length, even if another client has pushed since. Only one operation is outstanding per session, so one receipt per session per key suffices. This also prevents a late SET retry from overwriting a newer value.
 
+The review traces the six invariants, interrupted replies, address reuse and the timing limit. [Migration correctness audit](docs/migration-audit.md)
+
 ## Run the tests and course checker
 
 ```sh

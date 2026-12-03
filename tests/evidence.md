@@ -20,6 +20,14 @@ Each command starts with a fresh cluster as described in the README.
 
 The default run recorded 0.57 ms p50, 5.74 ms p99 and a 2,549.91 ms maximum across successful requests. The checker counts a client timeout as an unknown outcome. A held receiver acknowledgment or a paused router can exceed a client's deadline even when the data remains safe.
 
+### Deliberate deadline overrun
+
+A separate strict checker run (`dba1dfb3`, seed 51) used two clients and paused one router for 32 seconds. The default per-operation timeout was 30 seconds. Of 405 workload requests, 404 succeeded and one received no reply before the deadline. All 300 final reads completed and the checker reported zero safety violations. This run intentionally fails its availability check. The two passing grading schedules above use shorter pauses.
+
+```sh
+./scripts/check-cluster.sh --strict --seed 51 --clients 2 --rate 20 --schedule 'sleep:1,stop,sleep:32,cont' --duration 36
+```
+
 ## Earlier runs before transfer retries
 
 | Schedule | Seed | Run ID | Workload operations | Failed / malformed replies | Verdict |
