@@ -12,6 +12,10 @@ use std::{
 };
 use tokio::time::{sleep, timeout};
 
+#[path = "support/relay.rs"]
+mod relay;
+use relay::Relay;
+
 struct Process(Child);
 
 impl Drop for Process {
@@ -35,9 +39,15 @@ impl Port {
     async fn start(self, bin: &str, options: &[&str]) -> Process {
         let addr = self.address();
         drop(self);
+        Process::start(&addr, bin, options).await
+    }
+}
+
+impl Process {
+    async fn start(addr: &str, bin: &str, options: &[&str]) -> Process {
         let mut process = Process(
             Command::new(bin)
-                .args(["--listen", &addr])
+                .args(["--listen", addr])
                 .args(options)
                 .stdin(Stdio::null())
                 .spawn()
@@ -46,7 +56,7 @@ impl Port {
         let end = Instant::now() + Duration::from_secs(5);
         loop {
             assert!(process.0.try_wait().unwrap().is_none(), "{bin} exited");
-            if micro_redis_cluster::wire::rpc(&addr, words(&["PING"]))
+            if micro_redis_cluster::wire::rpc(addr, words(&["PING"]))
                 .await
                 .is_ok()
             {
@@ -177,12 +187,7 @@ async fn paused_router_recovers_after_donor_shutdown() {
 // to accept writes while the donor is fenced and the destination cannot serve.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unchanged_keys_progress_while_range_copy_is_held() {
-    use micro_redis_cluster::wire::{err, rpc, serve_listener};
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
-    use tokio::sync::{Notify, mpsc};
+    use micro_redis_cluster::wire::{err, rpc};
 
     let [c, donor, receiver, proxy, r] = std::array::from_fn(|_| Port::reserve());
     let (coord, old, backend, incoming, router) = (
@@ -214,53 +219,12 @@ async fn unchanged_keys_progress_while_range_copy_is_held() {
         .find(|k| next.owner(hash(k.as_bytes())) == Some(incoming.as_str()))
         .unwrap();
 
-    let release = Arc::new(Notify::new());
-    let gate = release.clone();
-    let (began, mut waiting) = mpsc::channel(1);
-    let intercepted = Arc::new(AtomicBool::new(false));
-    proxy.0.set_nonblocking(true).unwrap();
-    let listener = tokio::net::TcpListener::from_std(proxy.0).unwrap();
-    let proxy_task = tokio::spawn(async move {
-        serve_listener(listener, move |mut conn| {
-            let (backend, gate, began, intercepted) = (
-                backend.clone(),
-                gate.clone(),
-                began.clone(),
-                intercepted.clone(),
-            );
-            async move {
-                while let Some(args) = conn.receive().await? {
-                    if args[0].eq_ignore_ascii_case(b"TAKE")
-                        && !intercepted.swap(true, Ordering::Relaxed)
-                    {
-                        began.send(()).await.unwrap();
-                        gate.notified().await;
-                    }
-                    conn.send(&rpc(&backend, args).await?).await?;
-                }
-                Ok(())
-            }
-        })
-        .await
-    });
-    timeout(Duration::from_secs(3), async {
-        while rpc(&incoming, words(&["PING"])).await.is_err() {
-            assert!(
-                !proxy_task.is_finished(),
-                "proxy terminated during readiness"
-            );
-            sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("gate failed to listen");
+    let relay = Relay::start(proxy, &backend);
+    let mut transfer = relay.hold_request(b"TAKE");
     let coord_task = coord.clone();
     let joining = incoming.clone();
     let add = tokio::task::spawn_blocking(move || ctl(&coord_task, &["add-node", &joining]));
-    timeout(Duration::from_secs(3), waiting.recv())
-        .await
-        .expect("transfer never reached the gate")
-        .unwrap();
+    assert_eq!(transfer.reached().await, None);
     let status = ctl(&coord, &["status"]);
     assert!(status.contains("progress transferring 0/1"), "{status}");
     assert!(
@@ -284,7 +248,7 @@ async fn unchanged_keys_progress_while_range_copy_is_held() {
         Frame::Integer(1)
     );
     // The rejected write addressed an absent key. It must not appear at cutover.
-    release.notify_one();
+    transfer.release();
     add.await.unwrap();
     assert_eq!(
         command(&mut client, &["LLEN", &moving]).await,
@@ -298,7 +262,6 @@ async fn unchanged_keys_progress_while_range_copy_is_held() {
         command(&mut client, &["LRANGE", &stable, "0", "-1"]).await,
         Frame::Array(vec![bulk("during-copy")])
     );
-    proxy_task.abort();
 }
 
 // The backing store applied a non-idempotent push, but retiring its proxy
@@ -306,13 +269,6 @@ async fn unchanged_keys_progress_while_range_copy_is_held() {
 // survive handoff along with the list and be replayed without a second push.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn applied_push_with_lost_reply_is_returned_once_after_retirement() {
-    use micro_redis_cluster::wire::{rpc, serve_listener};
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
-    use tokio::sync::{Notify, mpsc};
-
     let [c, donor, proxy, receiver, r1, r2] = std::array::from_fn(|_| Port::reserve());
     let (coord, backend, retiring, staying, r1_addr, r2_addr) = (
         c.address(),
@@ -329,44 +285,7 @@ async fn applied_push_with_lost_reply_is_returned_once_after_retirement() {
     let _receiver = receiver
         .start(env!("CARGO_BIN_EXE_storage-node"), &[])
         .await;
-    let (applied, mut applied_rx) = mpsc::channel(1);
-    let discard = Arc::new(Notify::new());
-    let gate = discard.clone();
-    let once = Arc::new(AtomicBool::new(false));
-    proxy.0.set_nonblocking(true).unwrap();
-    let listener = tokio::net::TcpListener::from_std(proxy.0).unwrap();
-    let proxy_task = tokio::spawn(async move {
-        serve_listener(listener, move |mut conn| {
-            let (backend, gate, applied, once) =
-                (backend.clone(), gate.clone(), applied.clone(), once.clone());
-            async move {
-                while let Some(args) = conn.receive().await? {
-                    let interrupt = args.iter().any(|part| part == b"delayed-item")
-                        && !once.swap(true, Ordering::Relaxed);
-                    let reply = rpc(&backend, args).await?;
-                    if interrupt {
-                        applied.send(reply).await.unwrap();
-                        gate.notified().await;
-                        return Ok(());
-                    }
-                    conn.send(&reply).await?;
-                }
-                Ok(())
-            }
-        })
-        .await
-    });
-    timeout(Duration::from_secs(3), async {
-        while rpc(&retiring, words(&["PING"])).await.is_err() {
-            assert!(
-                !proxy_task.is_finished(),
-                "proxy terminated during readiness"
-            );
-            sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("donor proxy failed readiness");
+    let relay = Relay::start(proxy, &backend);
     ctl(&coord, &["add-node", &retiring]);
     ctl(&coord, &["add-node", &staying]);
     let ring = Ring::new(&[retiring.clone(), staying], 16).unwrap();
@@ -382,22 +301,17 @@ async fn applied_push_with_lost_reply_is_returned_once_after_retirement() {
         .await;
     let mut writer = Conn::connect(&r1_addr).await.unwrap();
     let mut concurrent = Conn::connect(&r2_addr).await.unwrap();
+    let mut lost = relay.drop_reply(b"OP");
     let key1 = key.clone();
     let first =
         tokio::spawn(async move { command(&mut writer, &["RPUSH", &key1, "delayed-item"]).await });
-    assert_eq!(
-        timeout(Duration::from_secs(3), applied_rx.recv())
-            .await
-            .unwrap()
-            .unwrap(),
-        Frame::Integer(1)
-    );
+    assert_eq!(lost.reached().await, Some(Frame::Integer(1)));
     ctl(&coord, &["remove-node", &retiring]);
     assert_eq!(
         command(&mut concurrent, &["RPUSH", &key, "later-item"]).await,
         Frame::Integer(2)
     );
-    discard.notify_one();
+    lost.release();
     assert_eq!(first.await.unwrap(), Frame::Integer(1));
     let mut first_router = Conn::connect(&r1_addr).await.unwrap();
     for reader in [&mut first_router, &mut concurrent] {
@@ -406,5 +320,57 @@ async fn applied_push_with_lost_reply_is_returned_once_after_retirement() {
             Frame::Array(vec![bulk("delayed-item"), bulk("later-item")])
         );
     }
-    proxy_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retries_connect_when_a_removed_address_returns_during_refresh() {
+    let [c, a, b, proxy, r] = std::array::from_fn(|_| Port::reserve());
+    let (coord, old, other, metadata, router) = (
+        c.address(),
+        a.address(),
+        b.address(),
+        proxy.address(),
+        r.address(),
+    );
+    let _coordinator = c
+        .start(env!("CARGO_BIN_EXE_coordinator"), &["--vnodes", "1"])
+        .await;
+    let original = a.start(env!("CARGO_BIN_EXE_storage-node"), &[]).await;
+    let _other = b.start(env!("CARGO_BIN_EXE_storage-node"), &[]).await;
+    ctl(&coord, &["add-node", &old]);
+    ctl(&coord, &["add-node", &other]);
+    let ring = Ring::new(&[old.clone(), other], 1).unwrap();
+    let key = (0..)
+        .map(|i| format!("reused-{i}"))
+        .find(|k| ring.owner(hash(k.as_bytes())) == Some(old.as_str()))
+        .unwrap();
+
+    let relay = Relay::start(proxy, &coord);
+    let _router = r
+        .start(env!("CARGO_BIN_EXE_router"), &["--coordinator", &metadata])
+        .await;
+    let mut seed = Conn::connect(&router).await.unwrap();
+    assert_eq!(
+        command(&mut seed, &["RPUSH", &key, "first"]).await,
+        Frame::Integer(1)
+    );
+    ctl(&coord, &["remove-node", &old]);
+    drop(original);
+
+    // A fresh client on the same router has the stale route and no pooled socket.
+    let mut refresh = relay.hold_request(b"ROUTES");
+    let mut client = Conn::connect(&router).await.unwrap();
+    let moving = key.clone();
+    let write =
+        tokio::spawn(async move { command(&mut client, &["RPUSH", &moving, "second"]).await });
+    assert_eq!(refresh.reached().await, None);
+    let _replacement = Process::start(&old, env!("CARGO_BIN_EXE_storage-node"), &[]).await;
+    ctl(&coord, &["add-node", &old]);
+    refresh.release();
+
+    assert_eq!(write.await.unwrap(), Frame::Integer(2));
+    assert_eq!(
+        command(&mut seed, &["LRANGE", &key, "0", "-1"]).await,
+        Frame::Array(vec![bulk("first"), bulk("second")])
+    );
 }

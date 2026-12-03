@@ -16,13 +16,16 @@ struct Router {
     coordinator: String,
     cache: RwLock<Routes>,
 }
+fn decode_routes(reply: Frame) -> io::Result<Routes> {
+    let Frame::BulkString(data) = reply else {
+        return Err(io::Error::other("invalid routing reply"));
+    };
+    Ok(serde_json::from_slice(&data)?)
+}
 impl Router {
     async fn refresh(&self) -> io::Result<()> {
-        let Frame::BulkString(data) = wire::rpc(&self.coordinator, words(&["ROUTES"])).await?
-        else {
-            return Err(io::Error::other("invalid routing reply"));
-        };
-        let new: Routes = serde_json::from_slice(&data)?;
+        let reply = wire::retry_rpc(&self.coordinator, words(&["ROUTES"])).await?;
+        let new = decode_routes(reply)?;
         let mut cache = self.cache.write().await;
         if new.revision >= cache.revision {
             *cache = new
@@ -38,8 +41,9 @@ impl Router {
             b"SET" | b"LPUSH" | b"RPUSH"
         ) {
             if client.session.is_none() {
+                // A lost allocation reply only leaves an unused session ID.
                 let Frame::BulkString(id) =
-                    wire::rpc(&self.coordinator, words(&["SESSION"])).await?
+                    wire::retry_rpc(&self.coordinator, words(&["SESSION"])).await?
                 else {
                     return Err(io::Error::other("coordinator refused session allocation"));
                 };
@@ -72,11 +76,11 @@ impl Router {
                         Ok(conn) => {
                             pool.insert(owner.clone(), conn);
                         }
-                        Err(e) => {
+                        Err(_) => {
+                            // The address may have left and rejoined while routes
+                            // were refreshed. No request was sent on this socket.
                             self.refresh().await?;
-                            if self.cache.read().await.ring.owner(h) == Some(owner.as_str()) {
-                                return Err(e);
-                            }
+                            tokio::time::sleep(Duration::from_millis(5)).await;
                             continue;
                         }
                     }
@@ -147,11 +151,11 @@ impl Router {
     }
 }
 pub async fn listen(addr: &str, coordinator: String) -> io::Result<()> {
+    let initial = wire::rpc(&coordinator, words(&["ROUTES"])).await?;
     let router = Arc::new(Router {
         coordinator,
-        cache: Default::default(),
+        cache: RwLock::new(decode_routes(initial)?),
     });
-    router.refresh().await?;
     wire::serve(addr, move |mut conn| {
         let router = router.clone();
         async move {

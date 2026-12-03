@@ -3,7 +3,7 @@ use bytes::{Buf, BytesMut};
 pub use redis_protocol::resp2::types::BytesFrame as Frame;
 use redis_protocol::resp2::{decode::decode_bytes_mut, encode::encode_bytes, types::Resp2Frame};
 use redis_protocol::resp2::{decode::decode_range, types::RangeFrame};
-use std::{future::Future, io};
+use std::{future::Future, io, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -38,8 +38,8 @@ impl Conn {
     }
     async fn read(&mut self) -> io::Result<Option<Frame>> {
         loop {
-            if let Some((frame, ..)) =
-                decode_bytes_mut(&mut self.buffer).map_err(io::Error::other)?
+            if let Some((frame, ..)) = decode_bytes_mut(&mut self.buffer)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
             {
                 return Ok(Some(frame));
             }
@@ -69,12 +69,16 @@ impl Conn {
     }
     pub async fn send(&mut self, f: &Frame) -> io::Result<()> {
         let mut data = vec![0; f.encode_len(false)];
-        let len = encode_bytes(&mut data, f, false).map_err(io::Error::other)?;
+        let len = encode_bytes(&mut data, f, false)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         self.stream.write_all(&data[..len]).await
     }
     pub async fn call(&mut self, args: Args) -> io::Result<Frame> {
-        self.send(&Frame::Array(args.into_iter().map(bulk).collect()))
-            .await?;
+        self.exchange(&Frame::Array(args.into_iter().map(bulk).collect()))
+            .await
+    }
+    async fn exchange(&mut self, request: &Frame) -> io::Result<Frame> {
+        self.send(request).await?;
         self.read()
             .await?
             .ok_or(io::ErrorKind::UnexpectedEof.into())
@@ -87,6 +91,26 @@ impl Conn {
 }
 pub async fn rpc(addr: &str, args: Args) -> io::Result<Frame> {
     Conn::connect(addr).await?.call(args).await
+}
+/// Only for RPCs whose caller can safely replay an ambiguously completed request.
+pub async fn retry_rpc(addr: &str, args: Args) -> io::Result<Frame> {
+    let request = Frame::Array(args.into_iter().map(bulk).collect());
+    let mut delay = Duration::from_millis(2);
+    loop {
+        let result = async { Conn::connect(addr).await?.exchange(&request).await }.await;
+        match result {
+            Err(e)
+                if !matches!(
+                    e.kind(),
+                    io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput
+                ) =>
+            {
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(Duration::from_millis(100));
+            }
+            other => return other,
+        }
+    }
 }
 pub async fn serve<F, Fut>(addr: &str, handle: F) -> io::Result<()>
 where
