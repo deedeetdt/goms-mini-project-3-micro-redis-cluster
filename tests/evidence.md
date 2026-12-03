@@ -2,6 +2,26 @@
 
 The [course checker](https://github.com/cs-muic/goms-2026-t1-tools/tree/c61a64f1c4a60bca14fe0a2e27ded21c0a670bf6/mrc-check) ran on macOS against release binaries on loopback. Each run started with three empty storage processes, 64 virtual nodes per storage node, one coordinator, and two routers. The checker used 16 clients and its default limit of zero failed operations. Each run also performed 300 final reads after the workload. The optional stop-node hook shut down each drained process.
 
+## Revised handoff at `44c6f3f`
+
+All 12 unit tests and all five real-process tests passed. The address-reuse test holds a route refresh between removing a process and re-adding its address. The original client receives list length 2. The handoff test drops one processed reply each for GIVE, TAKE, and FORGET. A stale router on the receiver appends a second item before TAKE is retried. The coordinator completes the removal, both items survive, and the donor rejoins at the same address.
+
+| Strict checker schedule | Seed | Run ID | Workload requests | Final reads | Errors, timeouts, malformed replies, violations |
+| --- | ---: | --- | ---: | ---: | ---: |
+| Default 60 seconds | 3 | 1e961447 | 117,393 | 300 | 0 |
+| Router paused during join, removal and donor shutdown, then another join and removal | 23 | c245cccc | 22,823 | 300 | 0 |
+
+Each command starts with a fresh cluster as described in the README.
+
+```sh
+./scripts/check-cluster.sh --strict --seed 3
+./scripts/check-cluster.sh --strict --seed 23 --schedule 'sleep:1,stop,add,remove,sleep:1,cont,add,remove' --duration 12
+```
+
+The default run recorded 0.57 ms p50, 5.74 ms p99 and a 2,549.91 ms maximum across successful requests. The checker counts a client timeout as an unknown outcome. A held receiver acknowledgment or a paused router can exceed a client's deadline even when the data remains safe.
+
+## Earlier runs before transfer retries
+
 | Schedule | Seed | Run ID | Workload operations | Failed / malformed replies | Verdict |
 | --- | ---: | --- | ---: | ---: | --- |
 | Static, 5 s | 13 | c53885e9 | 9,799 | 0 | PASS |

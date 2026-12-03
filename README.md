@@ -52,11 +52,11 @@ The ring hashes raw key bytes with 64-bit xxh3, seed zero. Each virtual node has
 Suppose `queue` moves from A to B. A membership change increments the epoch and compares the old and target rings at their combined boundaries. The coordinator transfers one changed interval `(lo, hi]` at a time.
 
 1. The coordinator sends `GIVE` to A. A takes an exclusive ownership lock, waits out commands that have already passed their ownership check, and revokes the interval. Every client operation holds a shared ownership lock through its data access. A newly arriving push therefore either finishes before revocation or gets a refusal before changing anything. This applies to absent keys too.
-2. A releases the ownership lock, detaches keys using a hash-ordered index, and sends a typed snapshot through the coordinator. It includes complete strings, ordered lists, and the receipts for previous mutations. Other ranges can serve while this copy is in flight. Storage holds shard locks briefly for individual hash buckets and releases them before serialization or network I/O.
-3. B receives `TAKE`, verifies the interval, epoch and entries, installs them, then grants itself ownership. B can serve only after A has revoked its permission. In the gap neither can serve the key. A delayed transfer command cannot restore an older grant because every span retains its last change epoch.
-4. Once B confirms, the coordinator publishes the new owner of this interval and increments the routing revision. After the last interval it publishes the compact final ring. This sequencing applies to a join and to each interval of a departing node.
+2. A releases the ownership lock, detaches keys using a hash-ordered index, and retains the encoded snapshot in memory. The transfer ID consists of the epoch and both interval endpoints. Repeating the same `GIVE` returns those saved bytes. It includes complete strings, ordered lists, and the receipts for previous mutations. Other ranges can serve while this copy is in flight. Storage holds shard locks briefly for individual hash buckets and releases them before serialization or network I/O.
+3. B receives `TAKE`, verifies the interval, epoch and entries, installs them, then grants itself ownership. B can serve only after A has revoked its permission. In the gap neither can serve the key. If the acknowledgment is lost, repeating the exact `TAKE` returns OK without importing the snapshot again. A newer write at B survives that retry. Other grants and revocations must pass the per-span epoch check.
+4. Once B confirms, the coordinator publishes the new owner of this interval and increments the routing revision. It then sends `FORGET` to A and waits for confirmation. A discards only the export with that transfer ID. Repeated cleanup is safe, even if it arrives after a later export. After the last cleanup the coordinator publishes the compact final ring. This sequencing applies to a join and to each interval of a departing node.
 
-A router that contacts the wrong node gets `REFUSED`, refreshes the table, and retries with a short delay if the transfer is still running. Older refresh responses cannot replace newer revisions. Storage checks current ownership even when a router sends an old epoch. Unchanged keys can therefore run without waiting for a metadata refresh. Membership completion never waits for a paused router.
+A router that contacts the wrong node gets `REFUSED`, refreshes the table, and retries with a short delay if the transfer is still running. If a connection fails before a command is sent, the router refreshes and reconnects, including when the same address has since rejoined. Older refresh responses cannot replace newer revisions. Storage checks current ownership even when a router sends an old epoch. Unchanged keys can therefore run without waiting for a metadata refresh. Membership completion never waits for a paused router.
 
 Each writing client connection obtains a unique session ID from the coordinator. Its router numbers mutations in client order. Each key records the most recent mutation and reply for each writing session under the same lock as the data. If a push executes just before A retires and its response is interrupted, the router retries the same identity at B. B returns the original length, even if another client has pushed since. Only one operation is outstanding per session, so one receipt per session per key suffices. This also prevents a late SET retry from overwriting a newer value.
 
@@ -68,7 +68,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-The process tests need local TCP sockets and POSIX signals. They hold a real range transfer open, suspend a router, stop a drained donor, and deliberately interrupt an already-applied write's reply.
+The process tests need local TCP sockets and POSIX signals. They hold a range transfer open, suspend a router, reuse a drained node's address during a route refresh, and interrupt replies to an applied push and to each handoff step.
 
 Build the course checker once. Run the following from the cluster repository in a shell with Git and Cargo:
 
@@ -93,14 +93,14 @@ With 100,000 distinct keys across four nodes, increasing virtual nodes per physi
 
 ![Balance and movement across four virtual-node counts](experiments/results/placement.png)
 
-Three local joins with 6,000 seeded 512-byte values and eight concurrent readers took a median of 36.94 ms. Of 130,720 correct GET replies, 1,989 for moving keys and 2,413 for stable keys overlapped a join. The table gives the median of the three per-run percentiles. Keys are grouped by whether their owner changed during the whole join, so individual requests may precede or follow their own interval's cutover.
+Three local joins with the revised handoff, 6,000 seeded 512-byte values and eight concurrent readers took a median of 79.39 ms. All 123,031 GETs returned the seeded value. Across the three runs, 3,427 moving-key requests and 3,616 stable-key requests overlapped a membership change. The table gives the median of the three per-run percentiles. The groups describe which keys changed owner during the whole join.
 
 | GET during join | p50 | p99 |
 | --- | ---: | ---: |
-| Moving keys | 0.149 ms | 1.983 ms |
-| Stable keys | 0.142 ms | 0.527 ms |
+| Moving keys | 0.207 ms | 0.628 ms |
+| Stable keys | 0.196 ms | 0.584 ms |
 
-The moving-key tail shows the cost of handing off a range and refreshing a stale route. The stable population continued completing requests during the same joins. With 16 clients reading a single 64-byte value on loopback, direct standalone storage served a median 217,391 GET/s. A router in front of a single node served 113,636 GET/s, a 47.7% reduction. These timings include the router's TCP hop on this machine. Network distance, value size, contention and range size can change them. [Reproduction instructions, raw samples and environment](experiments/README.md)
+Both groups continued completing requests while ownership changed. These samples measure the full router path on loopback. With 16 clients reading a single 64-byte value, median throughput was 212,766 GET/s for standalone storage and 106,383 GET/s through one router, a 50.0% reduction. [Reproduction instructions, raw samples and environment](experiments/README.md)
 
 ![Latency by key group and direct versus routed throughput](experiments/results/runtime.png)
 
@@ -110,4 +110,6 @@ The first router implementation retried explicit ownership refusals but returned
 
 ## Limits
 
-The assignment assumes live processes and eventual network delivery. Data, receipts, and membership state live in memory. A failed internal transfer leaves the coordinator showing an unfinished change for diagnosis. The design provides no replica or recovery log. A very large value or heavily loaded interval can increase the duration of its handoff. Receipts consume memory proportional to the number of distinct writer sessions per key. Multi-key EXISTS reads one key at a time and does not provide a cluster-wide atomic snapshot.
+The cluster starts serving keyed commands after its first storage node joins. The launcher adds three nodes before opening the routers. During a handoff the coordinator retries transport interruptions of the same GIVE, TAKE or FORGET. A protocol rejection stops the change for diagnosis. Membership, keys, receipts and the pending export all live in memory.
+
+Service is eventual when processes keep running, paused routers resume, retries can reach a serving owner, and communication succeeds. A delayed receiver acknowledgment can stall a router even after the key is installed. An arbitrary network delay or pause can exceed a client's deadline. Other intervals can still execute during the copy, with shared CPU and lock contention. Write receipts grow with the number of distinct writer sessions per key. Multi-key EXISTS reads its keys individually.

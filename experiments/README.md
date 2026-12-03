@@ -22,8 +22,8 @@ On the recorded Apple M3 loopback run, max/mean load was 1.564, 1.249, 1.059 and
 
 ![Load balance and movement](results/placement.png)
 
-The median join took 36.942 ms. Across three fresh clusters, 1,989 moving-key GETs and 2,413 stable-key GETs overlapped a join. The median of the three per-run p50/p99 pairs was 0.149/1.983 ms for moving keys and 0.142/0.527 ms for stable keys. Moving keys showed the greater tail cost, while stable keys continued completing requests. All 130,720 GETs across the before, during and after windows returned the seeded value. The sample sizes and full timing distribution are available to examine variation between the three runs.
+With acknowledged export cleanup enabled, the median join took 79.388 ms. Across three fresh clusters, 3,427 moving-key GETs and 3,616 stable-key GETs overlapped a join. The median of the three per-run p50/p99 pairs was 0.207/0.628 ms for moving keys and 0.196/0.584 ms for stable keys. All 123,031 GETs across the before, during and after windows returned the seeded value. Per-run samples and timings are in the results directory.
 
-Median standalone throughput was 217,391 GET/s, versus 113,636 GET/s through a one-node router, a 47.7% reduction under this client count and payload size. All measurements were on a single host.
+Median standalone throughput was 212,766 GET/s, versus 106,383 GET/s through a one-node router, a 50.0% reduction on this machine. The Redis client warns that CONFIG discovery is unavailable on both endpoints and completes the GET benchmark.
 
 ![GET latency and throughput](results/runtime.png)
